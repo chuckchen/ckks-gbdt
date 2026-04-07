@@ -1,0 +1,14 @@
+[project]
+name = "ckks-gbdt-repro"
+version = "0.1.0"
+description = "Reproduction of encrypted GBDT inference from Xiao et al. (2019)"
+requires-python = ">=3.14"
+dependencies = [
+  "lightgbm>=4.6.0",
+  "numpy>=2.4.4",
+  "pandas>=3.0.2",
+  "scikit-learn>=1.8.0",
+]
+
+[tool.uv]
+package = false
