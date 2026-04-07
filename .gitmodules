@@ -1,0 +1,3 @@
+[submodule "vendor/HEAAN"]
+	path = vendor/HEAAN
+	url = https://github.com/kimandrik/HEAAN.git
