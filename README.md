@@ -52,6 +52,7 @@ The implementation has two layers:
 The core files are:
 
 - [`scripts/train_and_export.py`](./scripts/train_and_export.py)
+- [`scripts/paper_repro.py`](./scripts/paper_repro.py)
 - [`src/model.cpp`](./src/model.cpp)
 - [`src/inference.cpp`](./src/inference.cpp)
 - [`src/main.cpp`](./src/main.cpp)
@@ -77,6 +78,44 @@ The Python stage writes the following artifacts:
 
 This design matters because the encrypted runtime does not depend on LightGBM internals. It only consumes a simple tree IR and a polynomial approximation bundle.
 
+## Paper-Style Reproduction
+
+The fastest way to audit paper-vs-implementation gaps now is the dedicated reproduction harness:
+
+Credit:
+
+```bash
+.venv/bin/python scripts/paper_repro.py \
+  --dataset credit \
+  --output-dir artifacts/credit_repro
+```
+
+MNIST:
+
+```bash
+.venv/bin/python scripts/paper_repro.py \
+  --dataset mnist \
+  --output-dir artifacts/mnist_repro \
+  --degrees 24 \
+  --steepnesses 128
+```
+
+This workflow:
+
+- reuses local OpenML caches when available
+- trains with the paper-style tree counts, depths, and learning rate
+- evaluates the exact model on the full test split by default
+- sweeps polynomial approximation settings in plaintext using the exported tree IR
+- writes a `summary.txt`, `sweep.csv`, and `report.json`
+- exports a bundle under `output-dir/bundle` for the selected degree and steepness
+
+The current full-test checkpoints in this environment are:
+
+- Credit exact micro-F1: `0.8195`
+- MNIST exact micro-F1: `0.9769`
+
+These remain above the paper's reported baselines (`0.613` and `0.912`), which means the repo still should be treated as a transparent reproduction harness rather than a claim of exact experimental parity.
+
 ## Export a model bundle
 
 Credit:
@@ -100,8 +139,8 @@ MNIST:
 Note:
 
 - The paper does not identify a specific GBDT training library, only the HE library. This reproduction uses `lightgbm` to train and export the plaintext tree ensemble, then evaluates the exported trees with `HEAAN` in C++.
-- The `credit` export works end to end in the current environment.
-- The `mnist` export is currently blocked by repeated interrupted OpenML downloads in this environment.
+- `train_and_export.py` now accepts `--data-home` and will reuse an existing local cache when possible.
+- If `--limit` is omitted or set to `0`, the full test split is exported.
 
 ## How Tree Inference Becomes HE-Friendly
 
@@ -137,7 +176,13 @@ The main C++ pieces are:
 - `evaluate_tree()`
   - sums all leaf contributions into one encrypted tree score
 
-The product tree is the practical realization of the paper's reduced multiplication-depth idea. Instead of multiplying terms one by one, the code combines them in a balanced way to keep multiplicative depth lower.
+The C++ evaluator now follows the paper's recursive subtree form more closely:
+
+```text
+a * (left - right) + right
+```
+
+This keeps the implementation closer to the paper's internal-node optimization instead of expanding every tree into explicit leaf paths.
 
 ## Vertical Packing
 
@@ -222,7 +267,7 @@ Full exported Credit bundle:
   artifacts/credit/labels.txt \
   artifacts/credit/scores.csv \
   artifacts/credit/coeffs.txt \
-  64
+  --limit 64
 ```
 
 Fast debug run on a subset of trees:
@@ -234,8 +279,15 @@ Fast debug run on a subset of trees:
   artifacts/credit/labels.txt \
   artifacts/credit/scores.csv \
   artifacts/credit/coeffs.txt \
-  16 \
-  30
+  --limit 16 \
+  --max-trees 30
 ```
 
-The optional final argument caps the number of trees, which is useful for quick checks. When a tree cap is used, the reported exact score gap is marked as `n/a` because the plaintext score file still reflects the full model.
+Additional HE controls are now exposed:
+
+- `--logN`
+- `--logQ`
+- `--logp`
+- `--slots`
+
+The binary prints the resolved HE parameters and the number of evaluated trees so experiment reports are explicit about the encryption setup actually used.

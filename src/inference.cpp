@@ -6,11 +6,16 @@
 #include <complex>
 #include <iostream>
 #include <map>
-#include <memory>
 #include <stdexcept>
 #include <utility>
 
 namespace {
+
+struct SubtreeValue {
+  bool is_constant = true;
+  double constant = 0.0;
+  Ciphertext cipher;
+};
 
 const Node& find_node(const Tree& tree, int id) {
   for (const auto& node : tree.nodes) {
@@ -33,6 +38,14 @@ Ciphertext add_aligned(Scheme& scheme, Ciphertext lhs, Ciphertext rhs) {
   lhs = align_to(scheme, lhs, target);
   rhs = align_to(scheme, rhs, target);
   scheme.addAndEqual(lhs, rhs);
+  return lhs;
+}
+
+Ciphertext sub_aligned(Scheme& scheme, Ciphertext lhs, Ciphertext rhs) {
+  long target = std::min(lhs.logq, rhs.logq);
+  lhs = align_to(scheme, lhs, target);
+  rhs = align_to(scheme, rhs, target);
+  scheme.subAndEqual(lhs, rhs);
   return lhs;
 }
 
@@ -65,52 +78,84 @@ Ciphertext eval_power_poly(
   return result;
 }
 
-Ciphertext one_minus(Scheme& scheme, Ciphertext value) {
-  scheme.negateAndEqual(value);
-  scheme.addConstAndEqual(value, 1.0, value.logp);
-  return value;
-}
-
-Ciphertext balanced_product(Scheme& scheme, std::vector<Ciphertext> terms, long logp) {
-  if (terms.empty()) {
-    throw std::runtime_error("Cannot multiply an empty term set");
-  }
-  while (terms.size() > 1) {
-    std::vector<Ciphertext> next;
-    next.reserve((terms.size() + 1) / 2);
-    for (std::size_t i = 0; i < terms.size(); i += 2) {
-      if (i + 1 == terms.size()) {
-        next.push_back(std::move(terms[i]));
-        continue;
-      }
-      long target = std::min(terms[i].logq, terms[i + 1].logq);
-      Ciphertext lhs = align_to(scheme, terms[i], target);
-      Ciphertext rhs = align_to(scheme, terms[i + 1], target);
-      scheme.multAndEqual(lhs, rhs);
-      scheme.reScaleByAndEqual(lhs, logp);
-      next.push_back(std::move(lhs));
-    }
-    terms = std::move(next);
-  }
-  return terms.front();
-}
-
-void collect_leaf_terms(
+SubtreeValue evaluate_subtree(
+    Scheme& scheme,
     const Tree& tree,
     int node_id,
-    std::vector<std::pair<int, bool>>& path,
-    std::vector<std::pair<double, std::vector<std::pair<int, bool>>>>& out) {
-  const auto& node = find_node(tree, node_id);
-  if (node.is_leaf) {
-    out.push_back({node.leaf_value, path});
-    return;
+    const std::map<int, Ciphertext>& node_decisions,
+    std::map<int, SubtreeValue>& subtree_cache,
+    long logp,
+    long logq) {
+  const auto subtree_it = subtree_cache.find(node_id);
+  if (subtree_it != subtree_cache.end()) {
+    return subtree_it->second;
   }
 
-  path.push_back({node.id, true});
-  collect_leaf_terms(tree, node.left, path, out);
-  path.back() = {node.id, false};
-  collect_leaf_terms(tree, node.right, path, out);
-  path.pop_back();
+  const auto& node = find_node(tree, node_id);
+  if (node.is_leaf) {
+    SubtreeValue leaf;
+    leaf.is_constant = true;
+    leaf.constant = node.leaf_value;
+    subtree_cache.emplace(node_id, leaf);
+    return leaf;
+  }
+
+  SubtreeValue left = evaluate_subtree(
+      scheme,
+      tree,
+      node.left,
+      node_decisions,
+      subtree_cache,
+      logp,
+      logq);
+  SubtreeValue right = evaluate_subtree(
+      scheme,
+      tree,
+      node.right,
+      node_decisions,
+      subtree_cache,
+      logp,
+      logq);
+  Ciphertext decision = node_decisions.at(node.id);
+  Ciphertext value;
+
+  if (left.is_constant && right.is_constant) {
+    value = scheme.multByConst(decision, left.constant - right.constant, logp);
+    scheme.addConstAndEqual(value, right.constant, 2 * logp);
+    scheme.reScaleByAndEqual(value, logp);
+  } else if (left.is_constant) {
+    Ciphertext diff = right.cipher;
+    scheme.negateAndEqual(diff);
+    scheme.addConstAndEqual(diff, left.constant, diff.logp);
+    Ciphertext scaled_decision = align_to(scheme, decision, diff.logq);
+    diff = align_to(scheme, diff, scaled_decision.logq);
+    scheme.multAndEqual(diff, scaled_decision);
+    scheme.reScaleByAndEqual(diff, logp);
+    value = add_aligned(scheme, diff, right.cipher);
+  } else if (right.is_constant) {
+    Ciphertext diff = left.cipher;
+    scheme.addConstAndEqual(diff, -right.constant, diff.logp);
+    Ciphertext scaled_decision = align_to(scheme, decision, diff.logq);
+    diff = align_to(scheme, diff, scaled_decision.logq);
+    scheme.multAndEqual(diff, scaled_decision);
+    scheme.reScaleByAndEqual(diff, logp);
+    scheme.addConstAndEqual(diff, right.constant, diff.logp);
+    value = diff;
+  } else {
+    Ciphertext diff = sub_aligned(scheme, left.cipher, right.cipher);
+    Ciphertext scaled_decision = align_to(scheme, decision, diff.logq);
+    diff = align_to(scheme, diff, scaled_decision.logq);
+    scheme.multAndEqual(diff, scaled_decision);
+    scheme.reScaleByAndEqual(diff, logp);
+    value = add_aligned(scheme, diff, right.cipher);
+  }
+
+  value = align_to(scheme, value, logq);
+  SubtreeValue cached;
+  cached.is_constant = false;
+  cached.cipher = value;
+  subtree_cache.emplace(node_id, cached);
+  return cached;
 }
 
 Ciphertext evaluate_tree(
@@ -143,36 +188,25 @@ Ciphertext evaluate_tree(
     node_decisions.emplace(node.id, eval_power_poly(scheme, algo, diff, coeffs, logp));
   }
 
-  std::vector<std::pair<double, std::vector<std::pair<int, bool>>>> leaves;
-  std::vector<std::pair<int, bool>> path;
-  collect_leaf_terms(tree, tree.root_id, path, leaves);
-
-  bool initialized = false;
-  Ciphertext acc;
-  for (const auto& leaf : leaves) {
-    std::vector<Ciphertext> terms;
-    terms.reserve(leaf.second.size());
-    for (const auto& [node_id, take_left] : leaf.second) {
-      auto decision = node_decisions.at(node_id);
-      terms.push_back(take_left ? decision : one_minus(scheme, decision));
+  std::map<int, SubtreeValue> subtree_cache;
+  SubtreeValue result = evaluate_subtree(
+      scheme,
+      tree,
+      tree.root_id,
+      node_decisions,
+      subtree_cache,
+      logp,
+      logq);
+  if (result.is_constant) {
+    auto* values = new std::complex<double>[slots]();
+    for (long i = 0; i < slots; ++i) {
+      values[i] = std::complex<double>(result.constant, 0.0);
     }
-
-    Ciphertext contribution = balanced_product(scheme, std::move(terms), logp);
-    scheme.multByConstAndEqual(contribution, leaf.first, logp);
-    scheme.reScaleByAndEqual(contribution, logp);
-
-    if (!initialized) {
-      acc = contribution;
-      initialized = true;
-    } else {
-      acc = add_aligned(scheme, acc, contribution);
-    }
+    Ciphertext constant = scheme.encrypt(values, slots, logp, logq);
+    delete[] values;
+    return constant;
   }
-
-  if (!initialized) {
-    throw std::runtime_error("Tree contained no leaves");
-  }
-  return align_to(scheme, acc, logq);
+  return result.cipher;
 }
 
 std::vector<Ciphertext> encrypt_features(
@@ -285,5 +319,11 @@ InferenceResult run_encrypted_inference(
     }
   }
 
-  return {std::move(decrypted_scores), std::move(labels)};
+  InferenceResult result;
+  result.decrypted_scores = std::move(decrypted_scores);
+  result.predicted_labels = std::move(labels);
+  result.resolved_logN = logN;
+  result.resolved_slots = slots;
+  result.trees_evaluated = tree_index;
+  return result;
 }

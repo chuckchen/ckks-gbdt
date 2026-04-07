@@ -16,6 +16,9 @@ struct InferenceConfig {
 struct InferenceResult {
   DenseMatrix decrypted_scores;
   std::vector<int> predicted_labels;
+  long resolved_logN = 0;
+  long resolved_slots = 0;
+  long trees_evaluated = 0;
 };
 
 InferenceResult run_encrypted_inference(

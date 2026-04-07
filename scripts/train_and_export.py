@@ -47,10 +47,47 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dataset", choices=sorted(DATASETS), required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
-    parser.add_argument("--limit", type=int, default=256)
+    parser.add_argument("--data-home", type=Path, default=None)
+    parser.add_argument("--limit", type=int, default=None)
     parser.add_argument("--cheb-degree", type=int, default=24)
     parser.add_argument("--steepness", type=float, default=128.0)
     return parser.parse_args()
+
+
+def repo_root() -> Path:
+    return Path(__file__).resolve().parents[1]
+
+
+def candidate_data_homes(dataset: str, output_dir: Path, requested: Path | None) -> list[Path]:
+    candidates: list[Path] = []
+    if requested is not None:
+        candidates.append(requested)
+
+    root = repo_root()
+    candidates.extend(
+        [
+            output_dir / "_sklearn_cache",
+            root / "artifacts" / dataset / "_sklearn_cache",
+            root / "artifacts" / f"{dataset}_full" / "_sklearn_cache",
+        ]
+    )
+
+    seen: set[Path] = set()
+    unique: list[Path] = []
+    for candidate in candidates:
+        resolved = candidate.resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        unique.append(candidate)
+    return unique
+
+
+def resolve_data_home(dataset: str, output_dir: Path, requested: Path | None) -> Path:
+    for candidate in candidate_data_homes(dataset, output_dir, requested):
+        if candidate.exists():
+            return candidate
+    return output_dir / "_sklearn_cache"
 
 
 def fetch_dataset(name: str, spec: DatasetSpec, data_home: Path) -> tuple[np.ndarray, np.ndarray]:
@@ -103,6 +140,25 @@ def train_model(spec: DatasetSpec, x_train: np.ndarray, y_train: np.ndarray) -> 
     model = lgb.LGBMClassifier(**params)
     model.fit(x_train, y_train)
     return model
+
+
+def raw_scores_from_model(model: lgb.LGBMClassifier, x_test: np.ndarray) -> np.ndarray:
+    raw_scores = model.predict(x_test, raw_score=True)
+    if raw_scores.ndim == 1:
+        return raw_scores.reshape(-1, 1)
+    return raw_scores
+
+
+def predictions_from_raw_scores(raw_scores: np.ndarray) -> np.ndarray:
+    if raw_scores.shape[1] == 1:
+        return (raw_scores[:, 0] >= 0).astype(int)
+    return np.argmax(raw_scores, axis=1)
+
+
+def resolved_limit(limit: int | None, row_count: int) -> int:
+    if limit is None or limit <= 0:
+        return row_count
+    return min(limit, row_count)
 
 
 def export_tree_lines(model: lgb.LGBMClassifier, n_features: int, n_outputs: int) -> list[str]:
@@ -186,7 +242,7 @@ def main() -> None:
     spec = DATASETS[args.dataset]
     out_dir = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
-    data_home = out_dir / "_sklearn_cache"
+    data_home = resolve_data_home(args.dataset, out_dir, args.data_home)
     data_home.mkdir(parents=True, exist_ok=True)
 
     x, y = fetch_dataset(args.dataset, spec, data_home)
@@ -194,31 +250,32 @@ def main() -> None:
     x_train, x_test = scale_features(x_train, x_test)
 
     model = train_model(spec, x_train, y_train)
-    raw_scores = model.predict(x_test[: args.limit], raw_score=True)
-    if raw_scores.ndim == 1:
-        raw_scores = raw_scores.reshape(-1, 1)
+    limit = resolved_limit(args.limit, x_test.shape[0])
+    raw_scores = raw_scores_from_model(model, x_test[:limit])
 
-    pred = np.argmax(raw_scores, axis=1) if raw_scores.shape[1] > 1 else (raw_scores[:, 0] >= 0).astype(int)
-    micro = f1_score(y_test[: args.limit], pred, average="micro")
+    pred = predictions_from_raw_scores(raw_scores)
+    micro = f1_score(y_test[:limit], pred, average="micro")
 
     lines = export_tree_lines(model, x_train.shape[1], raw_scores.shape[1])
     lines[0] = f"dataset\t{args.dataset}"
     (out_dir / "model.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    write_matrix(out_dir / "features.csv", x_test[: args.limit])
-    write_vector(out_dir / "labels.txt", y_test[: args.limit])
+    write_matrix(out_dir / "features.csv", x_test[:limit])
+    write_vector(out_dir / "labels.txt", y_test[:limit])
     write_matrix(out_dir / "scores.csv", raw_scores)
     write_coeffs(out_dir / "coeffs.txt", chebyshev_power_coeffs(args.cheb_degree, args.steepness))
     (out_dir / "summary.txt").write_text(
         "\n".join(
             [
                 f"dataset={args.dataset}",
-                f"samples={args.limit}",
+                f"samples={limit}",
+                f"test_samples={x_test.shape[0]}",
                 f"exact_micro_f1={micro:.6f}",
                 f"learning_rate={spec.learning_rate}",
                 f"n_estimators={spec.n_estimators}",
                 f"max_depth={spec.max_depth}",
                 f"chebyshev_degree={args.cheb_degree}",
                 f"steepness={args.steepness}",
+                f"data_home={data_home.resolve()}",
             ]
         )
         + "\n",

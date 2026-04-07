@@ -66,7 +66,7 @@ double mean_abs_gap(const DenseMatrix& lhs, const DenseMatrix& rhs) {
 
 int main(int argc, char** argv) {
   if (argc < 6) {
-    std::cerr << "usage: xiao2019_repro <model.txt> <features.csv> <labels.txt> <scores.csv> <coeffs.txt> [limit] [max_trees]\n";
+    std::cerr << "usage: xiao2019_repro <model.txt> <features.csv> <labels.txt> <scores.csv> <coeffs.txt> [limit] [max_trees] [--limit N] [--max-trees N] [--logN N] [--logQ N] [--logp N] [--slots N]\n";
     return 1;
   }
 
@@ -78,15 +78,58 @@ int main(int argc, char** argv) {
     auto coeffs = load_coefficients(argv[5]);
 
     InferenceConfig config;
-    if (argc >= 7) {
-      config.limit = std::stoi(argv[6]);
-      config.slot_count = config.limit;
-    } else {
-      config.limit = std::min<int>(128, static_cast<int>(features.rows.size()));
-      config.slot_count = config.limit;
+    config.limit = std::min<int>(128, static_cast<int>(features.rows.size()));
+    config.slot_count = config.limit;
+
+    int positional_count = 0;
+    for (int i = 6; i < argc; ++i) {
+      const std::string arg = argv[i];
+      if (arg == "--limit" || arg == "--max-trees" || arg == "--logN" || arg == "--logQ" || arg == "--logp" ||
+          arg == "--slots") {
+        if (i + 1 >= argc) {
+          throw std::runtime_error("Missing value for " + arg);
+        }
+        const std::string value = argv[++i];
+        if (arg == "--limit") {
+          config.limit = std::stoi(value);
+        } else if (arg == "--max-trees") {
+          config.max_trees = std::stoi(value);
+        } else if (arg == "--logN") {
+          config.logN = std::stol(value);
+        } else if (arg == "--logQ") {
+          config.logQ = std::stol(value);
+        } else if (arg == "--logp") {
+          config.logp = std::stol(value);
+        } else if (arg == "--slots") {
+          config.slot_count = std::stol(value);
+        }
+        continue;
+      }
+
+      if (arg.rfind("--", 0) == 0) {
+        throw std::runtime_error("Unknown flag: " + arg);
+      }
+
+      if (positional_count == 0) {
+        config.limit = std::stoi(arg);
+        config.slot_count = config.limit;
+      } else if (positional_count == 1) {
+        config.max_trees = std::stoi(arg);
+      } else {
+        throw std::runtime_error("Too many positional arguments");
+      }
+      ++positional_count;
     }
-    if (argc >= 8) {
-      config.max_trees = std::stoi(argv[7]);
+
+    config.limit = std::min<int>(config.limit, static_cast<int>(features.rows.size()));
+    config.limit = std::min<int>(config.limit, static_cast<int>(labels.size()));
+    config.limit = std::min<int>(config.limit, static_cast<int>(scores.rows.size()));
+    if (config.limit <= 0) {
+      throw std::runtime_error("No samples available for the requested limit");
+    }
+
+    if (config.slot_count < config.limit) {
+      config.slot_count = config.limit;
     }
 
     const auto exact_pred = exact_predictions(scores);
@@ -97,6 +140,11 @@ int main(int argc, char** argv) {
 
     std::cout << "dataset: " << bundle.dataset << "\n";
     std::cout << "samples: " << config.limit << "\n";
+    std::cout << "he_logN: " << encrypted.resolved_logN << "\n";
+    std::cout << "he_logQ: " << config.logQ << "\n";
+    std::cout << "he_logp: " << config.logp << "\n";
+    std::cout << "he_slots: " << encrypted.resolved_slots << "\n";
+    std::cout << "trees_evaluated: " << encrypted.trees_evaluated << "\n";
     std::cout << "exact_micro_f1: " << micro_f1(truth, exact) << "\n";
     std::cout << "encrypted_micro_f1: " << micro_f1(truth, encrypted.predicted_labels) << "\n";
     if (config.max_trees > 0) {
