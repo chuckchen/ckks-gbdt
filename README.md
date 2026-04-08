@@ -13,13 +13,15 @@ From a machine learning systems perspective, the repo is split into:
 
 The paper explicitly identifies the HE stack, but does not specify a plaintext GBDT training library. This reproduction therefore keeps the encrypted inference on the original `HEAAN` lineage while using `lightgbm` only to train and export a tree ensemble into a library-agnostic intermediate representation.
 
+The repo now also includes a sibling `xgboost` exporter that writes the same tree IR, so both plaintext trainers can feed the same encrypted inference binary.
+
 ## Environment
 
 Python tooling is managed with `uv`:
 
 ```bash
 UV_CACHE_DIR=.uv-cache uv venv .venv
-UV_CACHE_DIR=.uv-cache uv pip install --python .venv/bin/python numpy pandas scikit-learn lightgbm
+UV_CACHE_DIR=.uv-cache uv pip install --python .venv/bin/python numpy pandas scikit-learn lightgbm xgboost
 ```
 
 Native dependencies:
@@ -27,11 +29,29 @@ Native dependencies:
 - `ntl`
 - `gmp`
 - `libomp` for the Python `lightgbm` wheel on macOS
+- optional: `Microsoft SEAL >= 4.1` if you want the default `seal` encrypted inference backend
 
 ## Build
 
 ```bash
 cmake -S . -B build
+cmake --build build -j4
+```
+
+Backend selection is controlled by CMake flags:
+
+```bash
+cmake -S . -B build \
+  -DCMAKE_PREFIX_PATH=/path/to/seal/install \
+  -DCKKS_GBDT_ENABLE_SEAL=ON \
+  -DCKKS_GBDT_ENABLE_HEAAN=ON
+cmake --build build -j4
+```
+
+If you want a HEAAN-only build:
+
+```bash
+cmake -S . -B build -DCKKS_GBDT_ENABLE_SEAL=OFF -DCKKS_GBDT_ENABLE_HEAAN=ON
 cmake --build build -j4
 ```
 
@@ -46,13 +66,14 @@ The implementation has two layers:
 2. C++ HE layer
    - loads the exported tree bundle
    - encrypts features with vertical packing
-   - evaluates each tree over CKKS ciphertexts using HEAAN primitives
+   - evaluates each tree over CKKS ciphertexts using either HEAAN or Microsoft SEAL primitives
    - decrypts batched raw scores and derives final labels
 
 The core files are:
 
 - [`scripts/train_and_export.py`](./scripts/train_and_export.py)
-- [`scripts/paper_repro.py`](./scripts/paper_repro.py)
+- [`scripts/train_and_export_xgboost.py`](./scripts/train_and_export_xgboost.py)
+- [`scripts/export_common.py`](./scripts/export_common.py)
 - [`src/model.cpp`](./src/model.cpp)
 - [`src/inference.cpp`](./src/inference.cpp)
 - [`src/main.cpp`](./src/main.cpp)
@@ -80,24 +101,35 @@ This design matters because the encrypted runtime does not depend on LightGBM in
 
 ## Paper-Style Reproduction
 
-The fastest way to audit paper-vs-implementation gaps now is the dedicated reproduction harness:
+The fastest way to audit paper-vs-implementation gaps now is the built-in reproduction mode in each trainer script:
 
 Credit:
 
 ```bash
-.venv/bin/python scripts/paper_repro.py \
+.venv/bin/python scripts/train_and_export.py \
+  --paper-repro \
   --dataset credit \
   --output-dir artifacts/credit_repro
 ```
 
-MNIST:
+MNIST with LightGBM:
 
 ```bash
-.venv/bin/python scripts/paper_repro.py \
+.venv/bin/python scripts/train_and_export.py \
+  --paper-repro \
   --dataset mnist \
   --output-dir artifacts/mnist_repro \
   --degrees 24 \
   --steepnesses 128
+```
+
+Credit with XGBoost:
+
+```bash
+.venv/bin/python scripts/train_and_export_xgboost.py \
+  --paper-repro \
+  --dataset credit \
+  --output-dir artifacts/credit_repro_xgb
 ```
 
 This workflow:
@@ -127,6 +159,15 @@ Credit:
   --limit 64
 ```
 
+Credit with XGBoost:
+
+```bash
+.venv/bin/python scripts/train_and_export_xgboost.py \
+  --dataset credit \
+  --output-dir artifacts/credit_xgb \
+  --limit 64
+```
+
 MNIST:
 
 ```bash
@@ -139,7 +180,9 @@ MNIST:
 Note:
 
 - The paper does not identify a specific GBDT training library, only the HE library. This reproduction uses `lightgbm` to train and export the plaintext tree ensemble, then evaluates the exported trees with `HEAAN` in C++.
-- `train_and_export.py` now accepts `--data-home` and will reuse an existing local cache when possible.
+- The `xgboost` exporter emits the same `model.txt` / `features.csv` / `labels.txt` / `scores.csv` / `coeffs.txt` bundle format, so the encrypted runtime stays trainer-agnostic.
+- Both trainer scripts now support `--paper-repro` in addition to the default export mode.
+- Both trainer scripts accept `--data-home` and will reuse an existing local cache when possible.
 - If `--limit` is omitted or set to `0`, the full test split is exported.
 
 ## How Tree Inference Becomes HE-Friendly
@@ -202,7 +245,30 @@ Operationally, this means:
 - encrypted inference behaves like columnar batched serving rather than row-wise serving
 - communication and storage overhead are much smaller than encrypting one ciphertext per sample
 
-The packing logic is implemented in `encrypt_features()` in [`src/inference.cpp`](./src/inference.cpp).
+The packing logic for both backends is implemented in [`src/inference.cpp`](./src/inference.cpp) behind conditional compilation.
+
+## Backend Selection
+
+The encrypted runtime accepts `--backend`:
+
+- `heaan`
+  - uses the original HEAAN code already vendored in this repo
+- `seal`
+  - default backend when `CKKS_GBDT_ENABLE_SEAL=ON`
+  - built on Microsoft SEAL CKKS
+  - requires Microsoft SEAL to be installed before configuring CMake
+
+Example:
+
+```bash
+./build/xiao2019_repro \
+  artifacts/credit/model.txt \
+  artifacts/credit/features.csv \
+  artifacts/credit/labels.txt \
+  artifacts/credit/scores.csv \
+  artifacts/credit/coeffs.txt \
+  --backend seal
+```
 
 ## Model-Side Technical Considerations
 
