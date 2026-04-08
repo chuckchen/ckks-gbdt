@@ -66,7 +66,7 @@ double mean_abs_gap(const DenseMatrix& lhs, const DenseMatrix& rhs) {
 
 int main(int argc, char** argv) {
   if (argc < 6) {
-    std::cerr << "usage: xiao2019_repro <model.txt> <features.csv> <labels.txt> <scores.csv> <coeffs.txt> [limit] [max_trees] [--limit N] [--max-trees N] [--logN N] [--logQ N] [--logp N] [--slots N]\n";
+    std::cerr << "usage: xiao2019_repro <model.txt> <features.csv> <labels.txt> <scores.csv> <coeffs.txt> [limit] [max_trees] [--limit N] [--max-trees N] [--logN N] [--logQ N] [--logp N] [--slots N] [--backend heaan|seal]\n";
     return 1;
   }
 
@@ -85,7 +85,7 @@ int main(int argc, char** argv) {
     for (int i = 6; i < argc; ++i) {
       const std::string arg = argv[i];
       if (arg == "--limit" || arg == "--max-trees" || arg == "--logN" || arg == "--logQ" || arg == "--logp" ||
-          arg == "--slots") {
+          arg == "--slots" || arg == "--backend") {
         if (i + 1 >= argc) {
           throw std::runtime_error("Missing value for " + arg);
         }
@@ -102,6 +102,8 @@ int main(int argc, char** argv) {
           config.logp = std::stol(value);
         } else if (arg == "--slots") {
           config.slot_count = std::stol(value);
+        } else if (arg == "--backend") {
+          config.backend = value;
         }
         continue;
       }
@@ -139,6 +141,7 @@ int main(int argc, char** argv) {
     std::vector<int> exact(exact_pred.begin(), exact_pred.begin() + config.limit);
 
     std::cout << "dataset: " << bundle.dataset << "\n";
+    std::cout << "backend: " << encrypted.backend << "\n";
     std::cout << "samples: " << config.limit << "\n";
     std::cout << "he_logN: " << encrypted.resolved_logN << "\n";
     std::cout << "he_logQ: " << config.logQ << "\n";

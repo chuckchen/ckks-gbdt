@@ -2,6 +2,7 @@
 
 #include "model.h"
 
+#include <string>
 #include <vector>
 
 struct InferenceConfig {
@@ -11,11 +12,13 @@ struct InferenceConfig {
   long slot_count = 128;
   int limit = 128;
   int max_trees = -1;
+  std::string backend;
 };
 
 struct InferenceResult {
   DenseMatrix decrypted_scores;
   std::vector<int> predicted_labels;
+  std::string backend;
   long resolved_logN = 0;
   long resolved_slots = 0;
   long trees_evaluated = 0;
